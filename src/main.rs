@@ -11,7 +11,7 @@ mod projection;
 
 use clap::Parser;
 use cli::{Cli, Commands};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let cli = Cli::parse();
@@ -22,6 +22,9 @@ fn main() {
         }
         Commands::Watch => {
             watch_directory();
+        }
+        Commands::Scan => {
+            scan_filesystem();
         }
         Commands::Events { since, r#type, file } => {
             show_events(since, r#type, file);
@@ -34,6 +37,9 @@ fn main() {
         }
         Commands::Suggest { since, resolution, min_size } => {
             suggest_clusters(since, resolution, min_size);
+        }
+        Commands::Edit { since, resolution, min_size } => {
+            edit_clusters(since, resolution, min_size);
         }
         Commands::Commit { events, message } => {
             commit_events(events, message);
@@ -55,6 +61,9 @@ fn main() {
         }
         Commands::Push => {
             push_to_git();
+        }
+        Commands::Pull => {
+            pull_from_git();
         }
         Commands::Stats => {
             show_stats();
@@ -309,6 +318,381 @@ fn suggest_clusters(since: Option<String>, resolution: f64, min_size: usize) {
             None => "unclustered".to_string(),
         };
         println!("  Event {} -> {}", event_id, cluster_str);
+    }
+}
+
+fn edit_clusters(since: Option<String>, resolution: f64, min_size: usize) {
+    use console::Term;
+    use dialoguer::{Input, Select, MultiSelect};
+
+    let chrononaut_dir = Path::new(".chrononaut");
+    if !chrononaut_dir.exists() {
+        eprintln!("Chrononaut not initialized. Run 'chrononaut init' first.");
+        return;
+    }
+
+    let events_db = chrononaut_dir.join("stream.db");
+    let store = match events::EventStore::open(&events_db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to open event store: {}", e);
+            return;
+        }
+    };
+
+    let since_timestamp = since.as_ref().map(|s| parse_duration(s.clone()));
+    let events = match store.list_events(None, since_timestamp, Some(100000)) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("Failed to list events: {}", e);
+            return;
+        }
+    };
+
+    if events.is_empty() {
+        println!("No events found to cluster.");
+        return;
+    }
+
+    let mut clusterer = if (resolution - 1.0).abs() < f64::EPSILON {
+        cluster::ChangeClusterer::new()
+    } else {
+        cluster::ChangeClusterer::with_resolution(resolution)
+    };
+    clusterer.min_cluster_size = min_size;
+    clusterer.add_signal(Box::new(cluster::signals::TemporalSignal::new(1800)));
+    clusterer.add_signal(Box::new(cluster::signals::DependencySignal::new()));
+    clusterer.add_signal(Box::new(cluster::signals::SymbolSignal::new()));
+    clusterer.add_signal(Box::new(cluster::signals::CoChangeSignal::new(24, 2)));
+    clusterer.add_signal(Box::new(cluster::signals::StructuralSignal::new()));
+    clusterer.add_signal(Box::new(cluster::signals::SimilaritySignal::new()));
+    clusterer.add_signal(Box::new(cluster::signals::RenameSignal::new()));
+
+    let initial_clusters = clusterer.cluster_events(&events);
+
+    if initial_clusters.is_empty() {
+        println!("No meaningful clusters found.");
+        return;
+    }
+
+    let mut clusters: Vec<Vec<i64>> = initial_clusters.into_iter().collect();
+
+    let term = Term::stdout();
+
+    loop {
+        let _ = term.clear_screen();
+        println!("=== Chrononaut Edit Mode ===");
+        println!("  {} clusters, {} total events", clusters.len(), events.len());
+        println!();
+
+        for (i, cluster) in clusters.iter().enumerate() {
+            let min_ts = cluster.iter()
+                .filter_map(|id| events.iter().find(|e| e.id == *id))
+                .map(|e| e.timestamp)
+                .min()
+                .unwrap_or(0);
+            let max_ts = cluster.iter()
+                .filter_map(|id| events.iter().find(|e| e.id == *id))
+                .map(|e| e.timestamp)
+                .max()
+                .unwrap_or(0);
+
+            let file_count = cluster.iter()
+                .filter_map(|id| events.iter().find(|e| e.id == *id))
+                .filter_map(|e| extract_path_from_event(&e.event))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+
+            let event_ids_str: Vec<String> = cluster.iter().map(|id| id.to_string()).collect();
+
+            println!(
+                "  [{}] {} events, {} files ({}) [{}]",
+                i + 1,
+                cluster.len(),
+                file_count,
+                format_time_range(min_ts, max_ts),
+                event_ids_str.join(", "),
+            );
+        }
+
+        println!();
+        let actions = vec![
+            "View cluster details",
+            "Move event to another cluster",
+            "Merge two clusters",
+            "Split cluster (select events to extract)",
+            "Create new empty cluster",
+            "Delete empty cluster",
+            "Commit a cluster",
+            "Commit all clusters",
+            "Quit without committing",
+        ];
+
+        let selection = match Select::new()
+            .with_prompt("Action")
+            .items(&actions)
+            .default(0)
+            .interact_opt()
+        {
+            Ok(Some(s)) => s,
+            Ok(None) | Err(_) => return,
+        };
+
+        match selection {
+            0 => {
+                // View cluster details
+                let cluster_idx = match Select::new()
+                    .with_prompt("Select cluster")
+                    .items(&clusters.iter().enumerate().map(|(i, c)| format!("[{}] {} events", i + 1, c.len())).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                let _ = term.clear_screen();
+                println!("Cluster {} details:", cluster_idx + 1);
+                println!();
+                for event_id in &clusters[cluster_idx] {
+                    if let Some(record) = events.iter().find(|e| e.id == *event_id) {
+                        let path_str = extract_path_from_event(&record.event)
+                            .unwrap_or_else(|| "(no path)".to_string());
+                        println!("  [{}] {:?} {}", record.id, record.event, path_str);
+                    }
+                }
+                println!();
+                println!("Press Enter to continue...");
+                let _: String = Input::new().interact_text().unwrap_or_default();
+            }
+            1 => {
+                // Move event to another cluster
+                let all_event_ids: Vec<String> = events.iter().map(|e| e.id.to_string()).collect();
+                let event_idx = match MultiSelect::new()
+                    .with_prompt("Select events to move")
+                    .items(&all_event_ids)
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                if event_idx.is_empty() {
+                    continue;
+                }
+
+                let target = match Select::new()
+                    .with_prompt("Move to cluster")
+                    .items(&clusters.iter().enumerate().map(|(i, c)| format!("[{}] {} events", i + 1, c.len())).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                let event_ids_to_move: Vec<i64> = event_idx.iter().map(|&idx| events[idx].id).collect();
+
+                for event_id in &event_ids_to_move {
+                    for cluster in &mut clusters {
+                        cluster.retain(|id| id != event_id);
+                    }
+                    clusters[target].push(*event_id);
+                }
+
+                clusters.retain(|c| !c.is_empty());
+            }
+            2 => {
+                // Merge two clusters
+                if clusters.len() < 2 {
+                    println!("Need at least 2 clusters to merge.");
+                    continue;
+                }
+
+                let idx1 = match Select::new()
+                    .with_prompt("First cluster")
+                    .items(&clusters.iter().enumerate().map(|(i, c)| format!("[{}] {} events", i + 1, c.len())).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                let idx2 = match Select::new()
+                    .with_prompt("Second cluster")
+                    .items(&clusters.iter().enumerate().filter(|(i, _)| *i != idx1).map(|(i, c)| format!("[{}] {} events", i + 1, c.len())).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => {
+                        let actual = clusters.iter().enumerate().filter(|(i, _)| *i != idx1).nth(s).map(|(i, _)| i).unwrap_or(idx1);
+                        actual
+                    }
+                    Ok(None) | Err(_) => continue,
+                };
+
+                let merged: Vec<i64> = clusters[idx1].iter().chain(clusters[idx2].iter()).cloned().collect();
+                let mut new_clusters: Vec<Vec<i64>> = clusters.into_iter().enumerate()
+                    .filter(|(i, _)| *i != idx1 && *i != idx2)
+                    .map(|(_, c)| c)
+                    .collect();
+                new_clusters.push(merged);
+                clusters = new_clusters;
+            }
+            3 => {
+                // Split cluster
+                let cluster_idx = match Select::new()
+                    .with_prompt("Select cluster to split")
+                    .items(&clusters.iter().enumerate().map(|(i, c)| format!("[{}] {} events", i + 1, c.len())).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                let event_labels: Vec<String> = clusters[cluster_idx].iter().map(|id| {
+                    let event = events.iter().find(|e| e.id == *id);
+                    let path = event.and_then(|e| extract_path_from_event(&e.event)).unwrap_or_default();
+                    format!("[{}] {}", id, path)
+                }).collect();
+
+                let selected = match MultiSelect::new()
+                    .with_prompt("Select events to extract into new cluster")
+                    .items(&event_labels)
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                if selected.is_empty() {
+                    continue;
+                }
+
+                let to_extract: Vec<i64> = selected.iter().map(|&idx| clusters[cluster_idx][idx]).collect();
+                let remaining: Vec<i64> = clusters[cluster_idx].iter().filter(|id| !to_extract.contains(id)).cloned().collect();
+
+                clusters[cluster_idx] = remaining;
+                clusters.push(to_extract);
+                clusters.retain(|c| !c.is_empty());
+            }
+            4 => {
+                // Create new empty cluster
+                clusters.push(Vec::new());
+
+                let all_event_ids: Vec<String> = events.iter().map(|e| e.id.to_string()).collect();
+                let selected = match MultiSelect::new()
+                    .with_prompt("Select events for new cluster")
+                    .items(&all_event_ids)
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => {
+                        clusters.pop();
+                        continue;
+                    }
+                };
+
+                let new_idx = clusters.len() - 1;
+                for &idx in &selected {
+                    let event_id = events[idx].id;
+                    for cluster in &mut clusters {
+                        cluster.retain(|id| *id != event_id);
+                    }
+                    clusters[new_idx].push(event_id);
+                }
+                clusters.retain(|c| !c.is_empty());
+            }
+            5 => {
+                // Delete empty cluster
+                let empty_clusters: Vec<usize> = clusters.iter().enumerate()
+                    .filter(|(_, c)| c.is_empty())
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if empty_clusters.is_empty() {
+                    println!("No empty clusters to delete.");
+                    continue;
+                }
+
+                let idx = match Select::new()
+                    .with_prompt("Select empty cluster to delete")
+                    .items(&empty_clusters.iter().map(|i| format!("Cluster {}", i + 1)).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => empty_clusters[s],
+                    Ok(None) | Err(_) => continue,
+                };
+
+                clusters.remove(idx);
+            }
+            6 => {
+                // Commit a cluster
+                let cluster_idx = match Select::new()
+                    .with_prompt("Select cluster to commit")
+                    .items(&clusters.iter().enumerate().map(|(i, c)| format!("[{}] {} events", i + 1, c.len())).collect::<Vec<_>>())
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                let message: String = match Input::new()
+                    .with_prompt("Commit message")
+                    .interact_text()
+                {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+
+                if message.is_empty() {
+                    println!("Commit message cannot be empty.");
+                    continue;
+                }
+
+                let event_ids: Vec<String> = clusters[cluster_idx].iter().map(|id| id.to_string()).collect();
+                commit_events(Some(event_ids.join(",")), message);
+                clusters.remove(cluster_idx);
+                println!("Press Enter to continue...");
+                let _: String = Input::new().interact_text().unwrap_or_default();
+            }
+            7 => {
+                // Commit all clusters
+                if clusters.is_empty() {
+                    println!("No clusters to commit.");
+                    continue;
+                }
+
+                let confirm = match Select::new()
+                    .with_prompt(&format!("Commit all {} clusters?", clusters.len()))
+                    .items(&["Yes, commit all", "No, go back"])
+                    .default(1)
+                    .interact_opt()
+                {
+                    Ok(Some(s)) => s == 0,
+                    Ok(None) | Err(_) => continue,
+                };
+
+                if !confirm {
+                    continue;
+                }
+
+                for (i, cluster) in clusters.iter().enumerate() {
+                    if cluster.is_empty() {
+                        continue;
+                    }
+                    let event_ids: Vec<String> = cluster.iter().map(|id| id.to_string()).collect();
+                    let message = format!("Auto-commit cluster {}", i + 1);
+                    commit_events(Some(event_ids.join(",")), message);
+                }
+
+                println!("All clusters committed.");
+                return;
+            }
+            8 => {
+                // Quit
+                println!("Quitting without committing.");
+                return;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -819,6 +1203,271 @@ fn garbage_collect() {
 
     let db_size_before = std::fs::metadata(&events_db).map(|m| m.len()).unwrap_or(0);
     println!("  Database size: {} bytes", db_size_before);
+}
+
+fn should_ignore(path: &Path, root: &Path) -> bool {
+    let relative = match path.strip_prefix(root) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+
+    let components: Vec<_> = relative.components().collect();
+
+    for component in &components {
+        if let std::path::Component::Normal(name) = component {
+            let name_str = name.to_string_lossy();
+
+            if name_str == ".chrononaut" || name_str == ".git"
+                || name_str == "node_modules" || name_str == "target"
+                || name_str == "__pycache__" || name_str == ".venv"
+                || name_str == "venv" || name_str == "dist"
+                || name_str == "build" || name_str == ".next"
+                || name_str == ".cache" || name_str == ".DS_Store"
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn scan_filesystem() {
+    let root = std::env::current_dir().expect("Failed to get current directory");
+    let chrononaut_dir = root.join(".chrononaut");
+    if !chrononaut_dir.exists() {
+        eprintln!("Chrononaut not initialized. Run 'chrononaut init' first.");
+        return;
+    }
+
+    let events_db = chrononaut_dir.join("stream.db");
+    let store = match events::EventStore::open(&events_db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to open event store: {}", e);
+            return;
+        }
+    };
+
+    let events = store.list_events(None, None, Some(100000)).expect("Failed to list events");
+    let snapshot = projection::Snapshot::from_events(&events);
+    let last_event_id = snapshot.event_id;
+
+    println!("Scanning filesystem (last known state: {} files)...", snapshot.file_count());
+
+    let mut on_disk = std::collections::HashMap::new();
+
+    fn walk_dir(dir: &Path, root: &Path, on_disk: &mut std::collections::HashMap<PathBuf, (u64, [u8; 32])>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if should_ignore(&path, root) {
+                    continue;
+                }
+                if path.is_file() {
+                    if let Ok(metadata) = std::fs::metadata(&path) {
+                        let size = metadata.len();
+                        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+                        let content_hash = match std::fs::read(&path) {
+                            Ok(data) => *blake3::hash(&data).as_bytes(),
+                            Err(_) => continue,
+                        };
+                        on_disk.insert(relative, (size, content_hash));
+                    }
+                } else if path.is_dir() {
+                    walk_dir(&path, root, on_disk);
+                }
+            }
+        }
+    }
+
+    walk_dir(&root, &root, &mut on_disk);
+
+    let mut created = 0u64;
+    let mut modified = 0u64;
+    let mut deleted = 0u64;
+
+    for (rel_path, (size, content_hash)) in &on_disk {
+        match snapshot.get_file(rel_path) {
+            Some(entry) => {
+                if entry.content_hash != *content_hash {
+                    let event = events::Event::ModifyChunk {
+                        path: rel_path.to_path_buf(),
+                        offset: 0,
+                        old_hash: Some(entry.content_hash),
+                        new_hash: *content_hash,
+                        old_len: Some(entry.size),
+                        new_len: *size,
+                    };
+                    let _ = store.append("main", Some(last_event_id), &event);
+                    modified += 1;
+                }
+            }
+            None => {
+                let event = events::Event::CreateFile {
+                    path: rel_path.to_path_buf(),
+                    content_hash: *content_hash,
+                    size: *size,
+                };
+                let _ = store.append("main", Some(last_event_id), &event);
+                created += 1;
+            }
+        }
+    }
+
+    for (rel_path, _entry) in &snapshot.files {
+        if !on_disk.contains_key(rel_path) {
+            let event = events::Event::DeleteFile {
+                path: rel_path.clone(),
+            };
+            let _ = store.append("main", Some(last_event_id), &event);
+            deleted += 1;
+        }
+    }
+
+    if created == 0 && modified == 0 && deleted == 0 {
+        println!("No differences found. Filesystem matches last known state.");
+    } else {
+        println!("Scan complete:");
+        println!("  {} files created (on disk but not tracked)", created);
+        println!("  {} files modified (content changed)", modified);
+        println!("  {} files deleted (tracked but missing from disk)", deleted);
+    }
+}
+
+fn pull_from_git() {
+    let root = std::env::current_dir().expect("Failed to get current directory");
+    let chrononaut_dir = root.join(".chrononaut");
+    if !chrononaut_dir.exists() {
+        eprintln!("Chrononaut not initialized. Run 'chrononaut init' first.");
+        return;
+    }
+
+    let repo = match git2::Repository::open(&root) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Failed to open git repository: {}", e);
+            return;
+        }
+    };
+
+    let remote_name = "origin";
+
+    println!("Fetching from {}...", remote_name);
+    let mut remote = match repo.find_remote(remote_name) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Remote '{}' not found: {}", remote_name, e);
+            return;
+        }
+    };
+
+    let mut callbacks = git2::RemoteCallbacks::new();
+    callbacks.credentials(|_url, _username, _allowed| {
+        git2::Cred::default()
+    });
+
+    let mut fetch_options = git2::FetchOptions::new();
+    fetch_options.remote_callbacks(callbacks);
+
+    if let Err(e) = remote.fetch(&[] as &[&str], Some(&mut fetch_options), None) {
+        eprintln!("Failed to fetch: {}", e);
+        return;
+    }
+
+    println!("Merging remote changes...");
+
+    let remote_branch = match repo.find_branch("origin/main", git2::BranchType::Remote) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Remote branch 'origin/main' not found: {}", e);
+            eprintln!("Running scan instead...");
+            scan_filesystem();
+            return;
+        }
+    };
+
+    let remote_annotated = match repo.reference_to_annotated_commit(remote_branch.get()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to get remote commit: {}", e);
+            return;
+        }
+    };
+
+    let analysis = repo.merge_analysis(&[&remote_annotated]).unwrap_or_else(|e| {
+        eprintln!("Merge analysis failed: {}", e);
+        std::process::exit(1);
+    });
+
+    if analysis.0.is_up_to_date() {
+        println!("Already up to date.");
+    } else if analysis.0.is_fast_forward() {
+        let oid = remote_annotated.id();
+        let commit = repo.find_commit(oid).unwrap();
+        let mut head_ref = repo.head().unwrap();
+        head_ref.set_target(commit.id(), "fast-forward pull").unwrap();
+        repo.checkout_tree(commit.as_object(), None).unwrap();
+        println!("Fast-forwarded to {}", &oid.to_string()[..8]);
+    } else if analysis.0.is_normal() {
+        repo.merge(&[&remote_annotated], None, None).unwrap_or_else(|e| {
+            eprintln!("Merge failed: {}", e);
+            std::process::exit(1);
+        });
+
+        let mut index = repo.index().unwrap();
+        if index.has_conflicts() {
+            eprintln!("Merge conflicts detected. Resolve manually.");
+            repo.cleanup_state().unwrap_or(());
+            return;
+        }
+
+        let sig = repo.signature().unwrap();
+        let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+        let remote_commit = repo.find_commit(remote_annotated.id()).unwrap();
+        let tree_oid = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "Merge remote-tracking branch 'origin/main'",
+            &tree,
+            &[&head_commit, &remote_commit],
+        ).unwrap();
+        repo.cleanup_state().unwrap_or(());
+        println!("Merged remote changes.");
+    } else {
+        eprintln!("Merge strategy not supported for this state.");
+        return;
+    }
+
+    println!("Importing new git commits...");
+    let events_db = chrononaut_dir.join("stream.db");
+    let store = match events::EventStore::open(&events_db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to open event store: {}", e);
+            return;
+        }
+    };
+
+    let importer = git::GitImporter::new(&repo, &store);
+    match importer.import_all() {
+        Ok(count) => {
+            if count > 0 {
+                println!("Imported {} new git commits into Chrononaut", count);
+            } else {
+                println!("No new git commits to import.");
+            }
+        }
+        Err(e) => {
+            eprintln!("Failed to import git history: {}", e);
+        }
+    }
+
+    println!("Scanning for filesystem changes...");
+    scan_filesystem();
 }
 
 fn parse_duration(s: String) -> i64 {

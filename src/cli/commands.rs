@@ -16,6 +16,9 @@ pub enum Commands {
     /// Watch directory and record events (run in background)
     Watch,
 
+    /// Scan filesystem and generate events for missed changes
+    Scan,
+
     /// Show recent events
     Events {
         /// Filter by time (e.g., "2h", "30m", "1d")
@@ -51,6 +54,21 @@ pub enum Commands {
 
     /// Suggest commit clusters
     Suggest {
+        /// Time range to analyze
+        #[arg(short, long)]
+        since: Option<String>,
+
+        /// Leiden resolution parameter (higher = more clusters)
+        #[arg(short = 'r', long, default_value = "1.0")]
+        resolution: f64,
+
+        /// Minimum events per cluster
+        #[arg(short = 'm', long, default_value = "2")]
+        min_size: usize,
+    },
+
+    /// Interactive TUI for editing clusters and committing
+    Edit {
         /// Time range to analyze
         #[arg(short, long)]
         since: Option<String>,
@@ -121,6 +139,9 @@ pub enum Commands {
 
     /// Push to git remote
     Push,
+
+    /// Pull from git remote, import new commits, and scan for missed changes
+    Pull,
 
     /// Show storage statistics
     Stats,
